@@ -48,6 +48,8 @@ def decode(address, word):
 
     if word == 0x0000000f:
         return "sync",
+    if word == 0x0000040f:
+        return "sync.p",
 
     if op == 0:
         if funct == 0:
@@ -159,6 +161,8 @@ def decode(address, word):
                     0x0d: "trunc.w.s",
                     0x0e: "ceil.w.s",
                 }[funct], fd, fs
+            if funct == 0x24 and rt == 0:
+                return "cvt.w.s", fd, fs
             if funct == 0x32:
                 return "c.eq.s", fs, rt
             if funct in (0x3c, 0x3d):
@@ -224,7 +228,7 @@ def target_of(instruction):
 def format_instruction(instruction):
     name = instruction[0]
 
-    if name in ("nop", "cache"):
+    if name in ("nop", "cache", "sync", "sync.p"):
         return name
 
     if name in ("sll", "srl", "sra", "rotr"):
@@ -290,7 +294,7 @@ def format_instruction(instruction):
         _, fd, fs, ft = instruction
         return f"{name} {freg(fd)}, {freg(fs)}, {freg(ft)}"
     if name in (
-        "mov.s", "trunc.w.s", "cvt.s.w", "sqrt.s",
+        "mov.s", "trunc.w.s", "cvt.s.w", "cvt.w.s", "sqrt.s",
         "abs.s", "neg.s", "floor.w.s", "round.w.s", "ceil.w.s",
     ):
         _, fd, fs = instruction

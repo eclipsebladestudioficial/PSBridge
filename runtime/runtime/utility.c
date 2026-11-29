@@ -1,4 +1,6 @@
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "psbridge.h"
 #include "psbridge_log.h"
@@ -10,6 +12,11 @@
 #define DIALOG_FINISHED 4
 
 #define SAVEDATA_LOAD_NO_DATA 0x80110307
+#define SAVEDATA_SIZES_NO_DATA 0x801103c7
+#define SAVEDATA_SIZES_PARAM 0x801103c8
+#define SAVEDATA_SIZES 8
+#define SAVEDATA_CLUSTER_BYTES (32u * 1024)
+#define SAVEDATA_FREE_KB (1024u * 1024)
 
 typedef struct {
     u32 size;
@@ -24,9 +31,56 @@ typedef struct {
 } UtilityDialog;
 
 typedef struct {
+    s32 cluster_size;
+    s32 free_clusters;
+    s32 free_kb;
+    char free_text[8];
+} SavedataFreeInfo;
+
+typedef struct {
+    s32 used_clusters;
+    s32 used_kb;
+    char used_text[8];
+    s32 used_32kb;
+    char used_32kb_text[8];
+} SavedataUsedInfo;
+
+typedef struct {
+    char game_name[16];
+    char save_name[20];
+    SavedataUsedInfo info;
+} SavedataSlotInfo;
+
+typedef struct {
+    u32 buffer;
+    u32 buffer_size;
+    u32 size;
+    s32 unknown;
+} SavedataFileData;
+
+typedef struct {
     UtilityDialog dialog;
     s32 mode;
+    s32 bind;
+    s32 overwrite;
+    char game_name[16];
+    char save_name[20];
+    u32 save_name_list;
+    char file_name[16];
+    u32 data_buffer;
+    u32 data_buffer_size;
+    u32 data_size;
+    u8 sfo[0x504];
+    SavedataFileData images_and_sound[4];
+    u32 new_data;
+    s32 focus;
+    s32 abort_status;
+    u32 ms_free;
+    u32 ms_data;
+    u32 utility_data;
 } SavedataParams;
+
+_Static_assert(sizeof(SavedataParams) == 1500, "Invalid PSP savedata parameter layout");
 
 typedef struct {
     UtilityDialog dialog;
@@ -198,16 +252,78 @@ static int next_status(int *status)
     return current;
 }
 
+static u32 savedata_clusters(u64 bytes)
+{
+    return (bytes + SAVEDATA_CLUSTER_BYTES - 1) / SAVEDATA_CLUSTER_BYTES;
+}
+
+static void savedata_size_text(char text[8], u32 kb, int round_up)
+{
+    static const char *const units[] = {"KB", "MB", "GB"};
+    unsigned int unit = 0;
+
+    while (kb >= 1024 && unit < 2) {
+        kb = (kb + (round_up ? 1023 : 0)) / 1024;
+        ++unit;
+    }
+
+    memset(text, 0, 8);
+    snprintf(text, 8, "%u %s", (unsigned int)kb, units[unit]);
+}
+
+static u32 savedata_sizes(const SavedataParams *params)
+{
+    SavedataFreeInfo *free_info = psbridge_guest_buffer(params->ms_free, sizeof(*free_info));
+    SavedataSlotInfo *slot = psbridge_guest_buffer(params->ms_data, sizeof(*slot));
+    SavedataUsedInfo *required = psbridge_guest_buffer(params->utility_data, sizeof(*required));
+
+    if (free_info) {
+        free_info->cluster_size = SAVEDATA_CLUSTER_BYTES;
+        free_info->free_clusters = SAVEDATA_FREE_KB / (SAVEDATA_CLUSTER_BYTES / 1024);
+        free_info->free_kb = SAVEDATA_FREE_KB;
+        savedata_size_text(free_info->free_text, SAVEDATA_FREE_KB, 0);
+    }
+
+    if (required) {
+        u32 clusters = 2;
+
+        if (params->file_name[0])
+            clusters += savedata_clusters((u64)params->data_size + 16);
+
+        for (int i = 0; i < 4; ++i)
+            clusters += savedata_clusters(params->images_and_sound[i].size);
+
+        required->used_clusters = clusters;
+        required->used_kb = clusters * (SAVEDATA_CLUSTER_BYTES / 1024);
+        required->used_32kb = required->used_kb;
+        savedata_size_text(required->used_text, required->used_kb, 1);
+        memcpy(required->used_32kb_text, required->used_text, sizeof(required->used_text));
+    }
+
+    if (slot) {
+        memset(&slot->info, 0, sizeof(slot->info));
+        return SAVEDATA_SIZES_NO_DATA;
+    }
+
+    return 0;
+}
+
 static int savedata_init(void *address)
 {
-    SavedataParams *params = psbridge_game_pointer(address);
+    u32 guest_address = (u32)(uintptr_t)address;
+    SavedataParams *params = psbridge_guest_buffer(guest_address, sizeof(UtilityDialog) + sizeof(s32));
 
     if (!params)
         return -1;
 
     params->dialog.result = 0;
 
-    if (
+    if (params->mode == SAVEDATA_SIZES) {
+        if (params->dialog.size < sizeof(*params) || !psbridge_guest_buffer(guest_address, sizeof(*params)))
+            params->dialog.result = SAVEDATA_SIZES_PARAM;
+        else
+            params->dialog.result = savedata_sizes(params);
+    } else if (
         params->mode == 0 ||
         params->mode == 2 ||
         params->mode == 4 ||

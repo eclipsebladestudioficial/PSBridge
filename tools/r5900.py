@@ -345,7 +345,7 @@ def emit(instruction, label, address, preserve_hi1=False):
     if name == "vfpu_call":
         return emit_vfpu_dispatch(instruction[1], address)
 
-    if name in ("nop", "sync"):
+    if name in ("nop", "sync", "sync.p"):
         return [name]
 
     if name in ("sll", "srl", "sra"):
@@ -521,7 +521,7 @@ def emit(instruction, label, address, preserve_hi1=False):
         _, ft, rs, offset = instruction
         return [f"{name} {freg(ft)}, {offset}({reg(rs)})"]
 
-    if name in ("round.w.s", "ceil.w.s", "floor.w.s"):
+    if name in ("round.w.s", "ceil.w.s", "floor.w.s", "cvt.w.s"):
         return emit_float_round(name, instruction[1], instruction[2], address)
 
     if name in ("mfc1", "mtc1", "cfc1", "ctc1"):

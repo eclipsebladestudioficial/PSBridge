@@ -19,6 +19,8 @@ extern unsigned char __psbridge_stack_end[];
 #define PSP_SCRATCH_SIZE   0x4000u
 #define PSP_UNCACHED       0x40000000u
 #define EE_RAM_MASK        0x1fffffffu
+#define EE_CACHED_SEGMENT  0x80000000u
+#define EE_UNCACHED_SEGMENT 0xa0000000u
 #define TLB_PAGE_1M        0x100000u
 #define TLB_PAGE_4M        0x400000u
 #define TLB_PAGE_16M       0x1000000u
@@ -294,13 +296,19 @@ void *psbridge_ram_pointer(u32 address, u32 size)
         physical = ((u32)(uintptr_t)guest_info.memory & EE_RAM_MASK) + offset;
     } else {
         offset = canonical - psp_heap_base;
-        if (offset >= psp_heap_size || size > psp_heap_size - offset)
-            return NULL;
+        if (offset < psp_heap_size && size <= psp_heap_size - offset) {
+            physical = psp_heap_physical + offset;
+        } else {
+            u32 heap_start = (u32)(uintptr_t)game_heap & EE_RAM_MASK;
+            offset = canonical - heap_start;
+            if (offset >= HEAP_SIZE || size > HEAP_SIZE - offset)
+                return NULL;
 
-        physical = psp_heap_physical + offset;
+            physical = canonical;
+        }
     }
 
-    return (void *)(uintptr_t)(physical | (uncached ? 0xa0000000 : 0x80000000));
+    return (void *)(uintptr_t)(physical | (uncached ? EE_UNCACHED_SEGMENT : EE_CACHED_SEGMENT));
 }
 
 void *psbridge_guest_buffer(u32 address, u32 size)
@@ -324,6 +332,11 @@ void *psbridge_game_pointer(const void *pointer)
 }
 
 static u32 heap_count;
+
+static void *heap_guest_address(const void *pointer)
+{
+    return (void *)((uintptr_t)pointer & EE_RAM_MASK);
+}
 
 static u32 align_up(u32 value, u32 alignment)
 {
@@ -543,7 +556,7 @@ static int psbridge_volatile_lock_raw(void *address, void *size)
         return -1;
 
     volatile_locked = 1;
-    *output_address = (u32) (uintptr_t)volatile_memory;
+    *output_address = (u32)(uintptr_t)heap_guest_address(volatile_memory);
     *output_size = 0x400000;
 
     return 0;
@@ -610,7 +623,7 @@ static void * psbridge_block_address_raw(int uid)
 
     for (index = 0; index < BLOCK_LIMIT; index++) {
         if (blocks[index].used && blocks[index].uid == uid)
-            return blocks[index].address;
+            return heap_guest_address(blocks[index].address);
     }
 
     return NULL;
@@ -690,7 +703,7 @@ static int psbridge_allocate_fpl_raw(int uid, void **output)
                 continue;
 
             pool->used_blocks |= 1u << block;
-            *real_output = (u8 *)pool->address + block * pool->block_size;
+            *real_output = heap_guest_address((u8 *)pool->address + block * pool->block_size);
             return 0;
         }
     }
@@ -810,11 +823,12 @@ static int psbridge_allocate_vpl_raw(int uid, u32 size, void *output, int try_on
             return -1;
         }
 
+        u32 guest_address = (u32)(uintptr_t)heap_guest_address(memory + 8);
         *(u32 *)memory = size;
-        *(u32 *)(memory + 4) = (u32)(uintptr_t)(memory + 8);
+        *(u32 *)(memory + 4) = guest_address;
         pool->count++;
         pool->allocated += size;
-        *result = (u32)(uintptr_t)(memory + 8);
+        *result = guest_address;
         if (size >= 0x800000u)
             PRINT_LOG("vpl gigante gozou uid %d tamanho %u endereco %08x heap %u\n",
                 uid, size, *result, HEAP_SIZE);
@@ -845,7 +859,7 @@ static int psbridge_reject_vpl_free(int uid, u32 address, u32 actual_uid, int ki
 static int psbridge_free_vpl_raw(int uid, void *address)
 {
     int index;
-    uintptr_t pointer = (uintptr_t)address;
+    uintptr_t pointer = (uintptr_t)psbridge_game_pointer(address);
 
     for (index = 0; index < VPL_LIMIT; index++) {
         VariablePool *pool = &variable_pools[index];
@@ -859,18 +873,18 @@ static int psbridge_free_vpl_raw(int uid, void *address)
 
         if (pointer < (uintptr_t)game_heap + 8 ||
             pointer >= (uintptr_t)game_heap + HEAP_SIZE + 8)
-            return psbridge_reject_vpl_free(uid, (u32)pointer, 0, 2);
+            return psbridge_reject_vpl_free(uid, (u32)(uintptr_t)address, 0, 2);
 
         entry = heap_lookup((void *)(pointer - 8));
         if (entry < 0)
-            return psbridge_reject_vpl_free(uid, (u32)pointer, 0, 2);
+            return psbridge_reject_vpl_free(uid, (u32)(uintptr_t)address, 0, 2);
 
         owner = heap_allocations[entry].size & 63u;
         if (owner != (u32)(index + 1)) {
             u32 actual_uid = owner > 0 && owner <= VPL_LIMIT &&
                 variable_pools[owner - 1].used ?
                 (u32)variable_pools[owner - 1].uid : 0;
-            return psbridge_reject_vpl_free(uid, (u32)pointer, actual_uid, 1);
+            return psbridge_reject_vpl_free(uid, (u32)(uintptr_t)address, actual_uid, 1);
         }
 
         stored = heap_span(entry);
