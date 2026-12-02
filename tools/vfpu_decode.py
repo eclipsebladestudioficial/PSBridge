@@ -5,11 +5,12 @@ VFPU_SIZES = {
     "q": 0x8080,
 }
 
-VFPU_PATTERNS = []
+VFPU_PATTERNS = [[] for _ in range(64)]
 
 
 def add_vfpu_opcode(name, opcode, mask):
-    VFPU_PATTERNS.append((name, int(opcode, 16), int(mask, 16)))
+    opcode = int(opcode, 16)
+    VFPU_PATTERNS[opcode >> 26].append((name, opcode, int(mask, 16)))
 
 
 def add_vfpu_variants(name, opcode, mask, sizes):
@@ -183,7 +184,7 @@ add_vfpu_opcode("vwbn.s", "D3000000", "FF008080")
 
 
 def identify_vfpu(instruction_word):
-    for name, opcode, mask in VFPU_PATTERNS:
+    for name, opcode, mask in VFPU_PATTERNS[instruction_word >> 26]:
         if instruction_word & mask == opcode:
             return name
     return None

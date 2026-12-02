@@ -16,6 +16,9 @@ from r5900 import emit, resolve_indirect_jump
 from relocate import PSP_USER_LOAD_ADDRESS, relocate
 
 
+DELAY_SLOT_INSTRUCTIONS = frozenset(branch_names + ("j", "jal", "jr", "jalr"))
+
+
 def read_game_code(elf, data, segments, absolute=False):
     base = 0 if absolute else min(vaddr - offset for offset, vaddr, *_ in segments)
     code = {}
@@ -23,9 +26,10 @@ def read_game_code(elf, data, segments, absolute=False):
 
     for raw_address, _ in read_code(elf):
         address = base + raw_address
-        instruction = decode(address, read_word(data, segments, address))
+        word = read_word(data, segments, address)
+        instruction = decode(address, word)
         if instruction[0] == "word":
-            raise ValueError(f"que porra de instrução é essa em 0x{address:08x}")
+            raise ValueError(f"que porra de instrução é essa em 0x{address:08x} (opcode 0x{word:08x})")
         code[address] = instruction
         names.add(instruction[0])
 
@@ -345,6 +349,39 @@ def needs_jump_lowering(instruction, delay_lines):
     return name in ("j", "jal", "jr", "jalr") and len(delay_lines) > 1
 
 
+def emit_code(lines, code, label, entry=None, single_instruction=None):
+    def emit_at(address, instruction, current_label=label, lower_address=None, preserve_hi1=False):
+        emission_address = address if instruction[0] == "vfpu_call" else (lower_address or address)
+        return emit(instruction, current_label, emission_address, preserve_hi1)
+
+    for address in sorted(code):
+        instruction = code[address]
+        name = instruction[0]
+
+        if address == entry:
+            lines.append("guest_entry:")
+
+        lines.append(f"{label(address)}:")
+
+        if name in DELAY_SLOT_INSTRUCTIONS:
+            delay = code.get(address + 4)
+            delay_lines = emit_at(address + 4, delay) if delay else []
+
+            if name in branch_names and (len(delay_lines) > 1 or name in vfpu_branches):
+                add_branch_with_long_delay(lines, address, instruction, delay, label, emit_at)
+                continue
+
+            if needs_jump_lowering(instruction, delay_lines):
+                add_jump_with_long_delay(lines, address, instruction, delay, label, emit_at)
+                continue
+
+        native = emit_at(address, instruction)
+        if single_instruction is not None and len(native) == 1:
+            single_instruction.add(address)
+        for line in native:
+            add_line(lines, line)
+
+
 def recompile(input_path, output_path):
     print("recompilando... deixa o cara gozar")
 
@@ -453,51 +490,10 @@ def recompile(input_path, output_path):
     if not word_locations:
         print("sem relocations de jump tables")
 
-    def emit_at(address, instruction, current_label=label, lower_address=None, preserve_hi1=False):
-        emission_address = address if instruction[0] == "vfpu_call" else (lower_address or address)
-        return emit(instruction, current_label, emission_address, preserve_hi1)
-
     lines = [".set noreorder", ".set noat", ".text", ".globl guest_entry"]
 
     single_instruction = set()
-    for address in sorted(code):
-        instruction = code[address]
-
-        if address == entry:
-            lines.append("guest_entry:")
-
-        lines.append(f"{label(address)}:")
-
-        delay = code.get(address + 4)
-        delay_lines = emit_at(address + 4, delay) if delay else []
-
-        if instruction[0] in branch_names and (len(delay_lines) > 1 or instruction[0] in vfpu_branches):
-            add_branch_with_long_delay(
-                lines,
-                address,
-                instruction,
-                delay,
-                label,
-                emit_at,
-            )
-            continue
-
-        if needs_jump_lowering(instruction, delay_lines):
-            add_jump_with_long_delay(
-                lines,
-                address,
-                instruction,
-                delay,
-                label,
-                emit_at,
-            )
-            continue
-
-        native = emit_at(address, instruction)
-        if len(native) == 1:
-            single_instruction.add(address)
-        for line in native:
-            add_line(lines, line)
+    emit_code(lines, code, label, entry, single_instruction)
 
     overlay_entries = []
 
@@ -518,39 +514,7 @@ def recompile(input_path, output_path):
         }
         overlay_external = overlay_direct_targets - overlay_addresses - addresses - set(import_map)
         unsupported_targets.update(overlay_external)
-        def emit_overlay_at(address, instruction, current_label=overlay_label, lower_address=None, preserve_hi1=False):
-            return emit_at(address, instruction, current_label, lower_address, preserve_hi1)
-
-        for address in sorted(overlay_code):
-            instruction = overlay_code[address]
-            lines.append(f"{overlay_label(address)}:")
-            delay = overlay_code.get(address + 4)
-            delay_lines = emit_overlay_at(address + 4, delay) if delay else []
-
-            if instruction[0] in branch_names and (len(delay_lines) > 1 or instruction[0] in vfpu_branches):
-                add_branch_with_long_delay(
-                    lines,
-                    address,
-                    instruction,
-                    delay,
-                    overlay_label,
-                    emit_overlay_at,
-                )
-                continue
-
-            if needs_jump_lowering(instruction, delay_lines):
-                add_jump_with_long_delay(
-                    lines,
-                    address,
-                    instruction,
-                    delay,
-                    overlay_label,
-                    emit_overlay_at,
-                )
-                continue
-
-            for line in emit_overlay_at(address, instruction):
-                add_line(lines, line)
+        emit_code(lines, overlay_code, overlay_label)
 
         overlay_map_addresses = set(overlay_addresses)
 
